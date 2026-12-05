@@ -1,11 +1,17 @@
 {
- "default": "m-c",
+ "default": "m-d",
  "list": [
   {
    "id": "m-c",
    "name": "Regulation M-C",
    "usageMonth": "2026-10",
    "built": "2026-11-24T04:23:57.726Z"
+  },
+  {
+   "id": "m-d",
+   "name": "Regulation M-D",
+   "usageMonth": "2026-11",
+   "built": "2026-12-05T16:48:27.043Z"
   }
  ]
 }
