@@ -34,7 +34,14 @@ const Calc = (() => {
     const ab = s.ri || !s.ab.some(a => toId(a) === toId(set.ability)) ? toId(s.ab[0]) : toId(set.ability);
     return { id: toId(set.species), s, types: s.t, stats, maxHp: stats[0], hp: stats[0], item: toId(set.item),
       ability: ab, nature: set.nature, sp, moves: (set.moves || []).map(toId).filter(m => D.moves[m]),
-      boosts: (set.boosts || [0, 0, 0, 0, 0, 0]).map(b => Math.max(-6, Math.min(6, +b || 0))), status: null };
+      boosts: (set.boosts || [0, 0, 0, 0, 0, 0]).map(b => Math.max(-6, Math.min(6, +b || 0))), status: orbStatus(set, s, ab) };
+  }
+  /** An Orb holder whose ability wants the status (Toxic Boost, Guts, Poison Heal...) plays as already statused. */
+  function orbStatus(set, s, ab) {
+    const it = toId(set.item);
+    if (it === 'toxicorb' && ['toxicboost', 'poisonheal', 'guts', 'quickfeet'].includes(ab) && !s.t.includes('Poison') && !s.t.includes('Steel')) return 'tox';
+    if (it === 'flameorb' && ['guts', 'flareboost', 'quickfeet'].includes(ab) && !s.t.includes('Fire')) return 'brn';
+    return null;
   }
 
   const pokeRound = x => Math.ceil(x - 0.5);
@@ -155,6 +162,9 @@ const Calc = (() => {
     let bpMod = 4096;
     if (f.helped) bpMod = chain(bpMod, 6144);
     if (has(a, 'technician') && bp <= 60) bpMod = chain(bpMod, 6144);
+    // Champions: Toxic Boost doubles physical base power while poisoned; Flare Boost x1.5 special while burned
+    if (has(a, 'toxicboost') && mv.c === 0 && (a.status === 'psn' || a.status === 'tox')) bpMod = chain(bpMod, 8192);
+    if (has(a, 'flareboost') && mv.c === 1 && a.status === 'brn') bpMod = chain(bpMod, 6144);
     if (has(a, 'toughclaws') && flag(mv, 'contact')) bpMod = chain(bpMod, 5325);
     if (has(a, 'sheerforce') && mv.sec) bpMod = chain(bpMod, 5325);
     if (has(a, 'ironfist') && flag(mv, 'punch')) bpMod = chain(bpMod, 4915);
@@ -203,6 +213,7 @@ const Calc = (() => {
     if (has(a, 'transistor') && type === 'Electric') aMod = chain(aMod, 5325);
     if (has(a, 'dragonsmaw') && type === 'Dragon') aMod = chain(aMod, 6144);
     if (has(a, 'steelworker') && type === 'Steel') aMod = chain(aMod, 6144);
+    if (has(a, 'guts') && physical && a.status) aMod = chain(aMod, 6144);
     if (a.item === 'choiceband' && physical) aMod = chain(aMod, 6144);
     if (a.item === 'choicespecs' && !physical) aMod = chain(aMod, 6144);
     A = Math.max(1, applyMod(A, aMod));

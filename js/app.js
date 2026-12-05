@@ -222,8 +222,16 @@
   }
   function fillCommon(set) {
     const id = toId(set.species);
-    if (!D.species[id]) return;
-    Object.assign(set, commonSet(id));
+    const sp = D.species[id];
+    if (!sp) return;
+    if (sp.ri) {
+      // a Mega picked from the list: usage is filed under the base form, so take the base form's common set and
+      // give it THIS Mega's stone (Charizard-Mega-Y gets Charizardite Y even if X is more common)
+      const b = baseId(id);
+      Object.assign(set, commonSet(b));
+      set.item = D.items[toId(sp.ri)] || sp.ri;
+      set.baseAbility = set.ability;
+    } else Object.assign(set, commonSet(id));
     syncMega(set);
   }
   /** Base species id of a form (Charizard-Mega-Y -> charizard). */
@@ -437,6 +445,10 @@
     const sumRow = (label, key, cls) => `<tr><td class="name"><b>${label}</b></td>${counts.map(c => `<td class="${c[key] ? cls : ''}">${c[key] || ''}</td>`).join('')}</tr>`;
     const unresisted = T.filter((t, k) => !counts[k].resist && !counts[k].immune);
     const stacked = T.filter((t, k) => counts[k].weak >= 3 || (counts[k].weak >= 2 && counts[k].weak > counts[k].resist + counts[k].immune));
+    // shown as weak minus what the team covers (resists + immunities): 3 weak and 1 resist = ×2
+    const net = t => { const c = counts[T.indexOf(t)]; return c.weak - c.resist - c.immune; };
+    const netChip = t => { const c = counts[T.indexOf(t)], n = net(t);
+      return typeChip(t) + `<span class="muted" title="${c.weak} weak − ${c.resist + c.immune} resist/immune">×${Math.max(0, n)}</span>`; };
     v.innerHTML = `
       <p class="muted">Each cell = damage multiplier of that attacking type into your Pokémon, <b>including abilities and items</b>
         (Levitate, Thick Fat, Lightning Rod, Water Absorb, Flash Fire, Filter, Air Balloon…). Hover a marked cell to see why.</p>
@@ -444,7 +456,7 @@
       ${rows}${sumRow('Weak', 'weak', 'm2')}${sumRow('Resist', 'resist', 'm05')}${sumRow('Immune', 'immune', 'm0')}</table></div>
       <div class="summary">
         <div class="card"><h3>Not resisted by anyone</h3><div class="chips">${unresisted.map(typeChip).join('') || '<span class="good">Every type is resisted or blocked by someone.</span>'}</div></div>
-        <div class="card"><h3>Stacked weaknesses</h3><div class="chips">${stacked.map(t => typeChip(t) + `<span class="muted">×${counts[T.indexOf(t)].weak}</span>`).join(' ') || '<span class="good">None (no type hits 3+ or more than you cover)</span>'}</div></div>
+        <div class="card"><h3>Stacked weaknesses</h3><div class="muted" style="font-size:.85em;margin-bottom:4px">× = Pokémon weak to it, minus the ones that resist or are immune</div><div class="chips">${stacked.map(netChip).join(' ') || '<span class="good">None (no type hits 3+ or more than you cover)</span>'}</div></div>
         <div class="card"><h3>Ideas for a 6th / swap</h3><div>${suggestDefensive(unresisted, stacked)}</div></div>
       </div>`;
   }
