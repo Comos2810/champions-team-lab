@@ -344,13 +344,38 @@
     if (metaCache && metaCache.n === n) return metaCache;
     const ids = Object.keys(D.usage).sort((a, b) => D.usage[b].u - D.usage[a].u).slice(0, n);
     const total = ids.reduce((s, id) => s + D.usage[id].u, 0);
-    metaCache = ids.map(id => {
+    // A Pokémon can be used as its base form and as one or more Megas (Glimmora 66% base / 34% Mega, Raichu Mega Y 73%
+    // / Mega X 25%). Usage files them all under the base, so split by item: one entry per form run by 10%+ of them.
+    metaCache = [];
+    for (const id of ids) {
       const u = D.usage[id];
-      const { set, megaId } = metaSet(id);
-      const m = Calc.mon(set);
-      return { id, megaId, name: megaId ? D.species[megaId].n : D.species[id].n, set, mon: m, w: u.u / total, usage: u.u,
-        scarf: (u.it.choicescarf || 0) >= 0.2, moveUse: u.mv };
-    });
+      const { set } = metaSet(id);
+      const megas = Object.keys(D.species).filter(k => D.species[k].ri && toId(D.species[k].base) === id);
+      const forms = megas.map(k => ({ megaId: k, share: u.it[toId(D.species[k].ri)] || 0 }));
+      const megaShare = forms.reduce((a, f) => a + f.share, 0);
+      forms.push({ megaId: null, share: 1 - megaShare });
+      const kept = forms.filter(f => f.share >= 0.1);
+      if (!kept.length) kept.push(forms.sort((a, b) => b.share - a.share)[0]);
+      const split = kept.length > 1;
+      for (const f of kept) {
+        const fs = { ...set, moves: set.moves.slice(), sp: set.sp.slice() };
+        if (f.megaId) {
+          fs.species = D.species[f.megaId].n; fs.ability = D.species[f.megaId].ab[0];
+          fs.item = D.items[toId(D.species[f.megaId].ri)] || D.species[f.megaId].ri;
+        } else {
+          fs.species = D.species[id].n;
+          const stones = new Set(megas.map(k => toId(D.species[k].ri)));
+          const it = Object.entries(u.it).filter(([k]) => !stones.has(k)).sort((a, b) => b[1] - a[1])[0];
+          fs.item = it ? (D.items[it[0]] || it[0]) : '';
+          const ab = Object.entries(u.ab || {}).sort((a, b) => b[1] - a[1])[0];
+          fs.ability = ab ? ab[0] : D.species[id].ab[0];
+        }
+        const scarfShare = f.megaId ? 0 : Math.min(1, (u.it.choicescarf || 0) / Math.max(f.share, 1e-9));
+        metaCache.push({ id, key: f.megaId || id, megaId: f.megaId, name: D.species[f.megaId || id].n, set: fs, mon: Calc.mon(fs),
+          w: u.u * f.share / total, usage: u.u * f.share, formShare: f.share, split, scarfShare,
+          scarf: scarfShare >= 0.2, moveUse: u.mv });
+      }
+    }
     metaCache.n = n;
     return metaCache;
   }
@@ -596,7 +621,7 @@
       }
       if (!groups.size) groups.set(plainSpeed(x), { s: plainSpeed(x), share: 1, labels: new Map([[`${x.set.nature} ${x.set.sp[5]} SP`, 1]]) });
       const total = listed || 1;
-      const scarf = u.it.choicescarf || 0;
+      const scarf = x.scarfShare; // share of THIS form on Scarf (a Mega can't hold one)
       const fastFrac = [...groups.values()].filter(g => g.fast).reduce((a, g) => a + g.share / total, 0);
       for (const g of groups.values()) {
         const frac = g.share / total;
@@ -674,7 +699,7 @@
     const sets = filled();
     if (spreadState.slot >= sets.length) spreadState.slot = 0;
     const set = sets[spreadState.slot];
-    const metaNames = meta().map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join('');
+    const metaNames = meta().map(x => `<option value="${x.key}">${esc(x.name)}</option>`).join('');
     v.innerHTML = `<p class="muted">Pick goals; the finder looks for the spread (and nature) that meets all of them with the fewest Stat Points,
       then puts the rest into its attacking stat and HP/defenses. Attackers use their most common meta set. Suggested goals come in priority
       order: outspeed threats first (unless the team plays it under Trick Room), then OHKOs (up to 6, with the moves in its slot), then bulk.</p>
@@ -686,7 +711,7 @@
     $('#sfPlan').onchange = e => { spreadState.plan = e.target.value; render(); };
     spreadState.tr = isTrickRoomMon(set);
     $('#sfSlot').onchange = e => { spreadState.slot = +e.target.value; spreadState.goals = []; render(); };
-    $('#sfAdd').onclick = () => { spreadState.goals.push({ kind: 'survive', who: meta()[0].id, move: '', hits: 1 }); render(); };
+    $('#sfAdd').onclick = () => { spreadState.goals.push({ kind: 'survive', who: meta()[0].key, move: '', hits: 1 }); render(); };
     $('#sfSuggest').onclick = () => {
       // keep only goals this Pokémon can meet, adding them while all of them together still fit in 66 SP
       const cands = suggestGoals(set).filter(g => findSpread(set, [g]).length);
@@ -698,7 +723,7 @@
     };
     const gBox = $('#sfGoals');
     spreadState.goals.forEach((g, i) => {
-      const x = meta().find(m => m.id === g.who);
+      const x = meta().find(m => m.key === g.who || m.id === g.who);
       const moveOpts = g.kind === 'survive' ? (x ? x.mon.moves.filter(isAttack) : []) : (Calc.mon(set).moves.filter(isAttack));
       const row = h(`<div class="goal card">
         <select data-k="kind"><option value="survive">Survive</option><option value="outspeed">Outspeed</option><option value="ko">KO</option></select>
@@ -715,7 +740,7 @@
   }
   function goalOk(set, g, sp, nature) {
     const me = Calc.mon({ ...set, sp, nature });
-    const x = meta().find(m => m.id === g.who);
+    const x = meta().find(m => m.key === g.who || m.id === g.who);
     if (!x) return true;
     if (g.kind === 'outspeed') return Calc.speed(me) > (g.scarf ? scarfSpeed(x) : plainSpeed(x));
     if (g.kind === 'survive') {
@@ -737,7 +762,7 @@
       const need = (k, test) => { const start = sp[k]; for (let v = start; v <= 32; v++) { sp[k] = v; if (test()) return true; } sp[k] = start; return false; };
       let ok = true;
       for (const g of goals.filter(g => g.kind === 'outspeed')) ok = ok && need(5, () => goalOk(set, g, sp, nature));
-      const physical = goals.filter(g => g.kind === 'ko').some(g => { const me = Calc.mon(set); const b = g.move || (bestHit(me, meta().find(m => m.id === g.who).mon, field) || {}).mid; return b && D.moves[b].c === 0; });
+      const physical = goals.filter(g => g.kind === 'ko').some(g => { const me = Calc.mon(set); const b = g.move || (bestHit(me, meta().find(m => m.key === g.who || m.id === g.who).mon, field) || {}).mid; return b && D.moves[b].c === 0; });
       for (const g of goals.filter(g => g.kind === 'ko')) ok = ok && need(physical ? 1 : 3, () => goalOk(set, g, sp, nature));
       if (!ok) continue;
       // bulk: smallest HP + Def + SpD total that survives everything
@@ -847,7 +872,7 @@
       const sp = set.sp.slice(); sp[5] = 32;
       const myMax = Calc.speed(Calc.mon({ ...set, nature: fastNature, sp }));
       const reach = ms.map(x => ({ x, s: plainSpeed(x) })).filter(c => c.s < myMax).sort((a, b) => b.s - a.s || b.x.usage - a.x.usage);
-      if (reach.length) { goals.push({ kind: 'outspeed', who: reach[0].x.id }); nature = fastNature; }
+      if (reach.length) { goals.push({ kind: 'outspeed', who: reach[0].x.key }); nature = fastNature; }
     }
     // 2. OHKOs it can get with full attack investment (with the nature the speed goal leaves it)
     if (mainAtk > 0) {
@@ -856,13 +881,13 @@
       for (const x of ms) {
         if (goals.filter(g => g.kind === 'ko').length >= 6) break;
         const b = bestHit(strong, x.mon, field);
-        if (b && b.r.lo >= 1) goals.push({ kind: 'ko', who: x.id, move: b.mid, hits: 1 });
+        if (b && b.r.lo >= 1) goals.push({ kind: 'ko', who: x.key, move: b.mid, hits: 1 });
       }
     }
     // 3. bulk: common hits that come close to KOing it
     for (const row of matchup(m, field).rows.filter(r => !self.includes(r.x.id)).sort((a, b) => b.x.usage - a.x.usage)) {
       if (goals.filter(g => g.kind === 'survive').length >= 3) break;
-      if (row.theirs && row.theirs.r.hi >= 0.85 && row.theirs.r.lo < 1.3) goals.push({ kind: 'survive', who: row.x.id, move: row.theirs.mid, hits: 1 });
+      if (row.theirs && row.theirs.r.hi >= 0.85 && row.theirs.r.lo < 1.3) goals.push({ kind: 'survive', who: row.x.key, move: row.theirs.mid, hits: 1 });
     }
     return goals;
   }
