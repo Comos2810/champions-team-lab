@@ -72,3 +72,5 @@ footer { padding: 16px; font-size: 12px; }
 .ac div:hover, .ac div.on { background: #24476b; }
 .ac div.cur { font-weight: 700; color: var(--accent); }
 .ac { -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+
+.fieldhint button { font-size: 11px; padding: 1px 6px; margin-left: 2px; }
