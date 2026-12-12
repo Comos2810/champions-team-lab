@@ -388,6 +388,7 @@
     let best = null;
     for (const mid of a.moves) {
       if (!isAttack(mid) || (moveFilter && !moveFilter(mid))) continue;
+      if (f && f.terrain === 'psychic' && (D.moves[mid].pr || 0) > 0 && Calc.grounded(d)) continue; // Psychic Terrain blocks it
       const r = Calc.range(a, d, mid, f);
       const avg = (r.lo + r.hi) / 2 * (r.acc ?? 1);
       if (!best || avg > best.avg) best = { mid, r, avg };
@@ -423,21 +424,36 @@
     return { mon: { ...mon, boosts: clamped }, note };
   }
   const metaMatchCache = new Map();
-  function matchup(m, f) {
-    const key = JSON.stringify([m.id, m.item, m.ability, m.nature, m.sp, m.moves, m.boosts, f]);
+  /** Field for one side's Speed: weather/terrain for everyone, Tailwind per side. */
+  const sideField = (f, mine) => ({ weather: f.weather, terrain: f.terrain, tailwind: mine ? !!f.tw : !!f.oppTw });
+  /** "Grassy Seed +1 Def, Unburden x2 Spe" / "Swift Swim x2 Spe": what the field changed on this Pokémon. */
+  function fieldNote(m, f, mine) {
+    const ab = Calc.speedAbility(m, sideField(f, mine));
+    const parts = [];
+    if (m.fieldNote) parts.push(m.fieldNote);
+    if (ab && ab !== 'Unburden') parts.push(`${ab} x2 Spe`);
+    return parts.join(', ');
+  }
+  function matchup(m0, f) {
+    const key = JSON.stringify([m0.id, m0.item, m0.ability, m0.nature, m0.sp, m0.moves, m0.boosts, f]);
     if (metaMatchCache.has(key)) return metaMatchCache.get(key);
+    const m = Calc.fieldMon(m0, f);
     const rows = meta().map(x => {
-      const { mon: them, note } = oppStaged(x.mon, f);
+      const st = oppStaged(x.mon, f);
+      const them = Calc.fieldMon(st.mon, f);
+      const note = [st.note, fieldNote(them, f, false)].filter(Boolean).join(', ');
       const mine = bestHit(m, them, f);
       // their moves: only ones at least 15% of them run
       const theirs = bestHit(them, m, f, mid => (x.moveUse[mid] || 0) >= 0.15);
-      const sMe = Calc.speed(m, f), sThem = Calc.speed(them, {});
-      return { x, note, mine, theirs, ohko: mine ? koChance(mine.r, 1) : 0, twohko: mine ? koChance(mine.r, 2) : 0,
+      const sMe = Calc.speed(m, sideField(f, true)), sThem = Calc.speed(them, sideField(f, false));
+      // under Trick Room the slower one moves first
+      const first = f.trickroom ? sMe < sThem : sMe > sThem;
+      return { x, them, note, mine, theirs, ohko: mine ? koChance(mine.r, 1) : 0, twohko: mine ? koChance(mine.r, 2) : 0,
         ohkoBack: theirs ? koChance(theirs.r, 1) : 0, twohkoBack: theirs ? koChance(theirs.r, 2) : 0,
-        faster: sMe > sThem ? 1 : sMe === sThem ? 0.5 : 0, sMe, sThem: Math.floor(sThem) };
+        faster: first ? 1 : sMe === sThem ? 0.5 : 0, sMe, sThem: Math.floor(sThem) };
     });
     const sum = k => rows.reduce((s, r) => s + r[k] * r.x.w, 0);
-    const res = { rows, ohko: sum('ohko'), twohko: sum('twohko'), ohkoBack: sum('ohkoBack'), twohkoBack: sum('twohkoBack'), faster: sum('faster') };
+    const res = { rows, me: m, myNote: fieldNote(m, f, true), ohko: sum('ohko'), twohko: sum('twohko'), ohkoBack: sum('ohkoBack'), twohkoBack: sum('twohkoBack'), faster: sum('faster') };
     metaMatchCache.set(key, res);
     return res;
   }
@@ -550,21 +566,41 @@
       </div>`;
   }
 
-  function fieldControls(f, onchange) {
+  // abilities on your team that set the field when they come in
+  const SETTERS = { drizzle: ['weather', 'rain'], drought: ['weather', 'sun'], sandstream: ['weather', 'sand'], snowwarning: ['weather', 'snow'],
+    megasol: ['weather', 'sun'], grassysurge: ['terrain', 'grassy'], electricsurge: ['terrain', 'electric'], psychicsurge: ['terrain', 'psychic'],
+    mistysurge: ['terrain', 'misty'], hadronengine: ['terrain', 'electric'], orichalcumpulse: ['weather', 'sun'] };
+  /** Weather, terrain, Tailwind (each side) and Trick Room. Shared by Meta matchups, Speed tiers and Spread finder. */
+  function fieldControls(f, onchange, list) {
     const box = h(`<div class="controls">
       <label>Weather <select data-k="weather"><option value="">none</option><option value="rain">rain</option><option value="sun">sun</option><option value="sand">sand</option><option value="snow">snow</option></select></label>
       <label>Terrain <select data-k="terrain"><option value="">none</option><option value="grassy">grassy</option><option value="electric">electric</option><option value="psychic">psychic</option><option value="misty">misty</option></select></label>
+      <label><input type="checkbox" data-c="tw"> Your Tailwind</label>
+      <label><input type="checkbox" data-c="oppTw"> Their Tailwind</label>
+      <label><input type="checkbox" data-c="trickroom"> Trick Room</label>
+      <span class="muted fieldhint"></span>
     </div>`);
     box.querySelectorAll('select').forEach(s => { s.value = f[s.dataset.k] || ''; s.onchange = () => { f[s.dataset.k] = s.value || undefined; onchange(); }; });
+    box.querySelectorAll('[data-c]').forEach(c => { c.checked = !!f[c.dataset.c]; c.onchange = () => { f[c.dataset.c] = c.checked || undefined; onchange(); }; });
+    // "Rillaboom sets grassy terrain [use it]" when your team has a setter and the select is different
+    const hint = box.querySelector('.fieldhint');
+    for (const m of list || []) {
+      const st = SETTERS[m.ability];
+      if (!st || f[st[0]] === st[1]) continue;
+      const b = h(`<span>${esc(m.s.n)} sets ${st[1]} ${st[0]} <button class="small">use it</button></span>`);
+      b.querySelector('button').onclick = () => { f[st[0]] = st[1]; onchange(); };
+      hint.append(b, ' ');
+    }
     return box;
   }
+  const openDetails = new Set(); // meta matchups sections the user opened, kept open across re-renders
   const field = {};
 
   function viewMeta(v, list) {
     v.innerHTML = `<p class="muted">Against the top ${meta().length} Pokémon by usage (each with its most common item, ability, spread; their
       moves = everything at least 15% of them run). Stat stages you set on your Pokémon are used. Percentages are usage-weighted shares of the meta. OHKO/2HKO count damage rolls
       (no crits, Sash/Sturdy ignored); "back" = they do it to you with their best common move.</p>`;
-    v.append(fieldControls(field, render));
+    v.append(fieldControls(field, render, list));
     if (!field.oppBoosts) field.oppBoosts = [0, 0, 0, 0, 0, 0];
     const oc = h(`<div class="controls card"><b>Their side</b>
       <label title="Every opponent takes -1 Atk, except abilities/items that block or punish it"><input type="checkbox" id="oppIntim" ${field.intim ? 'checked' : ''}> Intimidated</label>
@@ -573,24 +609,28 @@
     oc.querySelector('#oppIntim').onchange = e => { field.intim = e.target.checked; render(); };
     oc.querySelectorAll('[data-ob]').forEach(sel => sel.onchange = e => { field.oppBoosts = field.oppBoosts.slice(); field.oppBoosts[+e.target.dataset.ob] = +e.target.value; render(); });
     v.append(oc);
-    let html = `<div class="scroll"><table><tr><th class="name">Pokémon</th><th>You OHKO</th><th>You 2HKO</th><th>OHKO you</th><th>2HKO you</th><th>You outspeed</th></tr>`;
+    let html = `<div class="scroll"><table><tr><th class="name">Pokémon</th><th>You OHKO</th><th>You 2HKO</th><th>OHKO you</th><th>2HKO you</th><th>${field.trickroom ? 'You move first (Trick Room)' : 'You outspeed'}</th></tr>`;
     const res = list.map(m => ({ m, r: matchup(m, field) }));
     for (const { m, r } of res) {
       const c = (x, good) => `<td class="pct ${good ? (x > 0.5 ? 'good' : '') : (x > 0.35 ? 'bad' : '')}">${pct(x)}</td>`;
-      html += `<tr><td class="name">${esc(m.s.n)}</td>${c(r.ohko, 1)}${c(r.twohko, 1)}${c(r.ohkoBack, 0)}${c(r.twohkoBack, 0)}${c(r.faster, 1)}</tr>`;
+      html += `<tr><td class="name">${esc(m.s.n)}${r.myNote ? ` <span class="muted">(${esc(r.myNote)})</span>` : ''}</td>${c(r.ohko, 1)}${c(r.twohko, 1)}${c(r.ohkoBack, 0)}${c(r.twohkoBack, 0)}${c(r.faster, 1)}</tr>`;
     }
     html += '</table></div>';
     v.append(h(`<div>${html}</div>`));
     for (const { m, r } of res) {
-      const det = h(`<details><summary><b>${esc(m.s.n)}</b> vs each meta Pokémon</summary></details>`);
+      const dkey = m.s.n;
+      const det = h(`<details${openDetails.has(dkey) ? ' open' : ''}><summary><b>${esc(m.s.n)}</b> vs each meta Pokémon${r.myNote ? ` <span class="muted">(${esc(r.myNote)})</span>` : ''}</summary></details>`);
+      det.addEventListener('toggle', () => { if (det.open) openDetails.add(dkey); else openDetails.delete(dkey); });
       let t = `<div class="scroll"><table><tr><th class="name">Opponent</th><th>Usage</th><th>Your best</th><th>Dmg</th><th>Their best</th><th>Dmg</th><th>Speed (you / them)</th></tr>`;
       for (const row of r.rows) {
         const d = x => x ? `${pct(x.r.lo)}–${pct(x.r.hi)}` : '—';
         const cls = x => x ? (x.r.lo >= 1 ? 'bad' : x.r.hi >= 1 ? 'warn' : '') : '';
-        t += `<tr><td class="name">${esc(row.x.name)}${row.note ? ` <span class="muted">(${esc(row.note)})</span>` : ''}</td><td>${pct(row.x.usage)}</td>
+        const xs = row.x.set;
+        const tip = `Assumed set: ${xs.item ? (D.items[toId(xs.item)] || xs.item) : 'no item'} · ${D.abilities[toId(xs.ability)]?.n || xs.ability} · ${xs.nature} ${xs.sp.join('/')} (HP/Atk/Def/SpA/SpD/Spe)`;
+        t += `<tr><td class="name" title="${esc(tip)}">${esc(row.x.name)}${row.note ? ` <span class="muted">(${esc(row.note)})</span>` : ''}</td><td>${pct(row.x.usage)}</td>
           <td>${row.mine ? esc(D.moves[row.mine.mid].n) : '—'}</td><td class="${row.mine && row.mine.r.lo >= 1 ? 'good' : ''}">${d(row.mine)}</td>
           <td>${row.theirs ? esc(D.moves[row.theirs.mid].n) : '—'}</td><td class="${cls(row.theirs)}">${d(row.theirs)}</td>
-          <td class="${row.faster === 1 ? 'good' : row.faster === 0 ? 'bad' : 'warn'}">${row.sMe} / ${row.sThem}${row.x.mon.item === 'choicescarf' ? ' (Scarf)' : ''}</td></tr>`;
+          <td class="${row.faster === 1 ? 'good' : row.faster === 0 ? 'bad' : 'warn'}">${row.sMe} / ${row.sThem}${row.them.item === 'choicescarf' ? ' (Scarf)' : ''}${field.trickroom ? ' TR' : ''}</td></tr>`;
       }
       det.append(h(t + '</table></div>'));
       v.append(det);
@@ -598,7 +638,8 @@
   }
 
   function viewSpeed(v, list) {
-    const opts = viewSpeed.opts || (viewSpeed.opts = { tw: false, n: 60, min: 0.08 });
+    const opts = viewSpeed.opts || (viewSpeed.opts = { n: 60, min: 0.08 });
+    const fThem = sideField(field, false);
     const ms = meta(opts.n);
     const entries = [];
     for (const x of ms) {
@@ -609,9 +650,10 @@
       for (const [spr, share] of Object.entries(u.sp || {})) {
         const [nature, nums] = spr.split(':');
         const spe = +nums.split('/')[5];
-        const m = Calc.mon({ ...x.set, nature, sp: nums.split('/').map(Number) });
-        const s0 = Calc.speed({ ...m, item: '' });
-        const g = groups.get(s0) || { s: s0, share: 0, labels: new Map(), fast: false };
+        // the field can change it: Seeds + Unburden, Room Service, Swift Swim / Chlorophyll / Sand Rush..., their Tailwind
+        const m = Calc.fieldMon(Calc.mon({ ...x.set, nature, sp: nums.split('/').map(Number) }), field);
+        const s0 = Calc.speed({ ...m, item: '' }, fThem);
+        const g = groups.get(s0) || { s: s0, share: 0, labels: new Map(), fast: false, fnote: fieldNote(m, field, false) };
         g.share += share; listed += share;
         // Scarf users invest in Speed: only spreads with 20+ Speed SP and no -Spe nature get a Scarf line
         if (spe >= 20 && (Calc.NATURES[nature] || [])[1] !== 5) g.fast = true;
@@ -619,7 +661,10 @@
         g.labels.set(lab, (g.labels.get(lab) || 0) + share);
         groups.set(s0, g);
       }
-      if (!groups.size) groups.set(plainSpeed(x), { s: plainSpeed(x), share: 1, labels: new Map([[`${x.set.nature} ${x.set.sp[5]} SP`, 1]]) });
+      if (!groups.size) {
+        const m = Calc.fieldMon(x.mon, field), s0 = Calc.speed({ ...m, item: m.item === 'choicescarf' ? '' : m.item }, fThem);
+        groups.set(s0, { s: s0, share: 1, labels: new Map([[`${x.set.nature} ${x.set.sp[5]} SP`, 1]]), fnote: fieldNote(m, field, false) });
+      }
       const total = listed || 1;
       const scarf = x.scarfShare; // share of THIS form on Scarf (a Mega can't hold one)
       const fastFrac = [...groups.values()].filter(g => g.fast).reduce((a, g) => a + g.share / total, 0);
@@ -627,24 +672,29 @@
         const frac = g.share / total;
         if (frac < opts.min && g !== [...groups.values()].sort((a, b) => b.share - a.share)[0]) continue;
         const label = [...g.labels.entries()].sort((a, b) => b[1] - a[1]).slice(0, 2).map(([l]) => l).join(' / ');
-        const pctSets = `${Math.round(frac * 100)}% of its spreads`;
+        const pctSets = `${Math.round(frac * 100)}% of its spreads${g.fnote ? ` · ${g.fnote}` : ''}${field.oppTw ? ' · Tailwind' : ''}`;
         // the Scarf sets are spread over the fast spreads only
         const scarfHere = g.fast && fastFrac > 0 ? Math.min(frac, scarf * frac / fastFrac) : 0;
         if (frac - scarfHere > 0.005 || !g.fast) entries.push({ name: x.name, s: g.s, note: `${label} · ${pctSets}`, usage: x.usage * (frac - scarfHere) });
         if (scarf >= 0.05 && g.fast) entries.push({ name: x.name + ' (Scarf)', s: Math.floor(g.s * 1.5), note: `${label}, Choice Scarf · ${Math.round(scarf * 100)}% of ${x.name} run Scarf`, usage: x.usage * scarfHere });
       }
     }
-    for (const m of list) entries.push({ name: m.s.n, s: Calc.speed(m, { tailwind: opts.tw }), note: `${m.nature} ${m.sp[5]} SP${m.boosts[5] ? `, ${m.boosts[5] > 0 ? '+' : ''}${m.boosts[5]} Spe` : ''}${opts.tw ? ', Tailwind' : ''}${m.item === 'choicescarf' ? ', Scarf' : ''}`, you: true });
-    entries.sort((a, b) => b.s - a.s || (b.you ? 1 : 0) - (a.you ? 1 : 0));
+    for (const m0 of list) {
+      const m = Calc.fieldMon(m0, field), fn = fieldNote(m, field, true);
+      entries.push({ name: m.s.n, s: Calc.speed(m, sideField(field, true)), note: `${m.nature} ${m.sp[5]} SP${m.boosts[5] ? `, ${m.boosts[5] > 0 ? '+' : ''}${m.boosts[5]} Spe` : ''}${field.tw ? ', Tailwind' : ''}${m.item === 'choicescarf' ? ', Scarf' : ''}${fn ? ', ' + fn : ''}`, you: true });
+    }
+    // Trick Room: the slowest moves first, so the list is turned around
+    entries.sort((a, b) => (field.trickroom ? a.s - b.s : b.s - a.s) || (b.you ? 1 : 0) - (a.you ? 1 : 0));
     const usageCount = Object.keys(D.usage).length;
-    v.innerHTML = `<div class="controls"><label><input type="checkbox" id="spTw" ${opts.tw ? 'checked' : ''}> Your side has Tailwind</label>
+    v.innerHTML = `<div id="spField"></div><div class="controls">
       <label>Show <select id="spN">${[30, 60, 100, 200].map(n => `<option value="${n}" ${opts.n === n ? 'selected' : ''}>${n >= usageCount ? 'all ' + usageCount : 'top ' + n}</option>`).join('')}</select> by usage</label>
       <label>Hide spreads under <select id="spMin">${[0, 0.05, 0.08, 0.15, 0.3].map(n => `<option value="${n}" ${opts.min === n ? 'selected' : ''}>${n * 100}%</option>`).join('')}</select> of a Pokémon</label></div>
       <p class="muted">Each Pokémon is split by the Speeds its common spreads give (Jolly vs Adamant, 32 vs less), plus a Scarf line when at least 5% run
-      Choice Scarf. Usage = share of all teams with that Pokémon at that Speed. Under Trick Room read the list bottom-up.</p>
+      Choice Scarf. Usage = share of all teams with that Pokémon at that Speed. Weather, terrain, Seeds (+ Unburden) and Tailwind change the numbers;
+      with Trick Room on, the list is sorted slowest first (top moves first).</p>
       <div class="scroll"><table><tr><th>Speed</th><th class="name">Pokémon</th><th class="name">Spread</th><th>Usage</th></tr>
       ${entries.map(e => `<tr class="${e.you ? 'you' : ''}"><td>${e.s}</td><td class="name">${esc(e.name)}</td><td class="name muted">${esc(e.note)}</td><td>${e.usage ? (e.usage >= 0.01 ? pct(e.usage) : '<1%') : ''}</td></tr>`).join('')}</table></div>`;
-    $('#spTw').onchange = e => { opts.tw = e.target.checked; render(); };
+    $('#spField').append(fieldControls(field, render, list));
     $('#spN').onchange = e => { opts.n = +e.target.value; render(); };
     $('#spMin').onchange = e => { opts.min = +e.target.value; render(); };
   }

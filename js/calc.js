@@ -227,11 +227,12 @@ const Calc = (() => {
 
     let base = Math.floor(Math.floor(22 * bp * A / Df) / 50) + 2;
     if (f.spread) base = applyMod(base, 3072);
-    const sunLike = f.weather === 'sun' || ['megasun', 'megasol'].includes(a.ability);
+    const umbrella = d.item === 'utilityumbrella';
+    const sunLike = !umbrella && (f.weather === 'sun' || ['megasun', 'megasol'].includes(a.ability));
     if (sunLike && type === 'Fire') base = applyMod(base, 6144);
     else if (sunLike && type === 'Water' && mid !== 'hydrosteam') base = applyMod(base, 2048);
-    else if (f.weather === 'rain' && type === 'Water') base = applyMod(base, 6144);
-    else if (f.weather === 'rain' && type === 'Fire') base = applyMod(base, 2048);
+    else if (!umbrella && f.weather === 'rain' && type === 'Water') base = applyMod(base, 6144);
+    else if (!umbrella && f.weather === 'rain' && type === 'Fire') base = applyMod(base, 2048);
     if (f.crit) base = Math.floor(base * (has(a, 'sniper') ? 2.25 : 1.5));
     base = Math.floor(base * (85 + (f.roll ?? 15)) / 100);
     if (hasType(a, type)) base = applyMod(base, has(a, 'adaptability') ? 8192 : 6144);
@@ -274,17 +275,56 @@ const Calc = (() => {
     return Math.ceil(1 / avg - 1e-9);
   }
 
+  /** Speed-doubling abilities that the field turns on (and Unburden once its item is used up). */
+  function speedAbility(m, f = {}) {
+    const w = m.item === 'utilityumbrella' && (f.weather === 'sun' || f.weather === 'rain') ? '' : f.weather;
+    if (has(m, 'chlorophyll') && w === 'sun') return 'Chlorophyll';
+    if (has(m, 'swiftswim') && w === 'rain') return 'Swift Swim';
+    if (has(m, 'sandrush') && w === 'sand') return 'Sand Rush';
+    if (has(m, 'slushrush') && w === 'snow') return 'Slush Rush';
+    if (has(m, 'surgesurfer') && f.terrain === 'electric') return 'Surge Surfer';
+    if (m.unburden && has(m, 'unburden')) return 'Unburden';
+    return '';
+  }
   function speed(m, f = {}) {
     let s = Math.floor(m.stats[5] * stageMult(m.boosts[5]));
-    if (f.tailwind) s *= 2;
     if (m.item === 'choicescarf') s = Math.floor(s * 1.5);
     if (m.item === 'ironball') s = Math.floor(s / 2);
-    const w = f.weather;
-    if ((has(m, 'chlorophyll') && w === 'sun') || (has(m, 'swiftswim') && w === 'rain') || (has(m, 'sandrush') && w === 'sand') || (has(m, 'slushrush') && w === 'snow')) s *= 2;
+    if (speedAbility(m, f)) s *= 2;
+    if (f.tailwind) s *= 2;
     if (f.par) s = Math.floor(s / 2);
     return s;
   }
 
-  return { TYPES, STATS, NATURES, toId, stat, mon, stageMult, damage, range, hitsToKo, typeEff, defMult, defNote, speed, grounded, isSpread,
+  /**
+   * The Pokémon as the field leaves it: a terrain Seed raises Def (Grassy/Electric) or SpD (Psychic/Misty) by 1 and is
+   * used up (so Unburden turns on), Room Service lowers Speed by 1 under Trick Room (also used up). Returns the same
+   * object if nothing changes, else a copy with .fieldNote ("Grassy Seed +1 Def, Unburden x2 Spe").
+   */
+  const SEEDS = { grassyseed: ['grassy', 2], electricseed: ['electric', 2], psychicseed: ['psychic', 4], mistyseed: ['misty', 4] };
+  function fieldMon(m, f = {}) {
+    const notes = [];
+    const boosts = m.boosts.slice();
+    let item = m.item, used = false;
+    const iname = id => (D.items && D.items[id]) || id;
+    const seed = SEEDS[item];
+    if (seed && f.terrain === seed[0]) {
+      const k = seed[1], up = has(m, 'contrary') ? -1 : has(m, 'simple') ? 2 : 1;
+      boosts[k] = Math.max(-6, Math.min(6, boosts[k] + up));
+      notes.push(`${iname(item)} ${up > 0 ? '+' : ''}${up} ${k === 2 ? 'Def' : 'SpD'}`);
+      used = true;
+    } else if (item === 'roomservice' && f.trickroom) {
+      boosts[5] = Math.max(-6, boosts[5] - 1);
+      notes.push('Room Service -1 Spe');
+      used = true;
+    }
+    if (!used) return m;
+    item = '';
+    const unburden = has(m, 'unburden');
+    if (unburden) notes.push('Unburden x2 Spe');
+    return { ...m, boosts, item, unburden, fieldNote: notes.join(', ') };
+  }
+
+  return { TYPES, STATS, NATURES, toId, stat, mon, stageMult, damage, range, hitsToKo, typeEff, defMult, defNote, speed, speedAbility, fieldMon, grounded, isSpread,
     set data(d) { D = d; }, get data() { return D; } };
 })();
